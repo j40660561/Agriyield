@@ -21,10 +21,17 @@
 (define-constant ERR_INVALID_WEATHER_DATA (err u1016))
 (define-constant ERR_INSURANCE_EXPIRED (err u1017))
 (define-constant ERR_WEATHER_CONDITION_NOT_MET (err u1018))
+(define-constant ERR_INSPECTOR_NOT_CERTIFIED (err u1019))
+(define-constant ERR_QUALITY_CERT_EXISTS (err u1020))
+(define-constant ERR_QUALITY_CERT_NOT_FOUND (err u1021))
+(define-constant ERR_INVALID_QUALITY_GRADE (err u1022))
+(define-constant ERR_CERT_PERIOD_EXPIRED (err u1023))
+(define-constant ERR_INSPECTOR_NOT_FOUND (err u1024))
 
 (define-data-var yield-counter uint u0)
 (define-data-var insurance-counter uint u0)
 (define-data-var weather-oracle principal tx-sender)
+(define-data-var certification-counter uint u0)
 
 (define-map yields
     uint
@@ -115,6 +122,46 @@
     }
 )
 
+;; Quality certification maps
+(define-map certified-inspectors
+    principal
+    {
+        certification-id: (string-ascii 50),
+        certified-at-block: uint,
+        expires-at-block: uint,
+        specialization: (string-ascii 30),
+        inspections-completed: uint,
+        average-rating: uint,
+        is-active: bool
+    }
+)
+
+(define-map yield-quality-certifications
+    uint
+    {
+        yield-id: uint,
+        inspector: principal,
+        quality-grade: (string-ascii 5),
+        grade-score: uint,
+        certification-date: uint,
+        expiry-date: uint,
+        inspection-notes: (string-ascii 200),
+        price-multiplier: uint,
+        is-valid: bool
+    }
+)
+
+(define-map inspector-performance
+    principal
+    {
+        total-inspections: uint,
+        disputed-certifications: uint,
+        accuracy-score: uint,
+        reputation-rating: uint,
+        last-inspection-block: uint
+    }
+)
+
 (define-read-only (get-yield (yield-id uint))
     (map-get? yields yield-id)
 )
@@ -157,6 +204,35 @@
 
 (define-read-only (calculate-premium (coverage-amount uint) (risk-factor uint))
     (/ (* coverage-amount risk-factor) u100)
+)
+
+;; Quality certification read-only functions
+(define-read-only (get-certified-inspector (inspector principal))
+    (map-get? certified-inspectors inspector)
+)
+
+(define-read-only (get-yield-quality-certification (cert-id uint))
+    (map-get? yield-quality-certifications cert-id)
+)
+
+(define-read-only (get-inspector-performance (inspector principal))
+    (map-get? inspector-performance inspector)
+)
+
+(define-read-only (get-current-certification-counter)
+    (var-get certification-counter)
+)
+
+(define-read-only (calculate-quality-multiplier (grade-score uint))
+    (if (<= grade-score u20) u80    ;; C grade: 80% price
+        (if (<= grade-score u40) u90    ;; B grade: 90% price
+            (if (<= grade-score u60) u100   ;; B+ grade: 100% price
+                (if (<= grade-score u80) u115   ;; A grade: 115% price
+                    u130                        ;; A+ grade: 130% price
+                )
+            )
+        )
+    )
 )
 
 (define-read-only (calculate-yield-value (expected-quantity uint) (price-per-unit uint))
@@ -501,3 +577,147 @@
         (> recorded-value threshold)
     )
 )
+
+;; Quality certification public functions
+(define-public (certify-inspector (inspector principal) (certification-id (string-ascii 50)) (specialization (string-ascii 30)) (validity-blocks uint))
+    (let
+        (
+            (expires-at (+ stacks-block-height validity-blocks))
+        )
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (> validity-blocks u0) ERR_CERT_PERIOD_EXPIRED)
+        (asserts! (is-none (map-get? certified-inspectors inspector)) ERR_INSPECTOR_NOT_FOUND)
+        
+        (map-set certified-inspectors inspector
+            {
+                certification-id: certification-id,
+                certified-at-block: stacks-block-height,
+                expires-at-block: expires-at,
+                specialization: specialization,
+                inspections-completed: u0,
+                average-rating: u100,
+                is-active: true
+            }
+        )
+        
+        (map-set inspector-performance inspector
+            {
+                total-inspections: u0,
+                disputed-certifications: u0,
+                accuracy-score: u100,
+                reputation-rating: u100,
+                last-inspection-block: stacks-block-height
+            }
+        )
+        (ok true)
+    )
+)
+
+(define-public (certify-yield-quality (yield-id uint) (grade-score uint) (inspection-notes (string-ascii 200)))
+    (let
+        (
+            (yield-data (unwrap! (map-get? yields yield-id) ERR_YIELD_NOT_FOUND))
+            (inspector-data (unwrap! (map-get? certified-inspectors tx-sender) ERR_INSPECTOR_NOT_CERTIFIED))
+            (cert-id (+ (var-get certification-counter) u1))
+            (quality-grade (get-quality-grade grade-score))
+            (price-multiplier (calculate-quality-multiplier grade-score))
+            (expiry-date (+ stacks-block-height u2016)) ;; 2 weeks validity
+            (performance-data (default-to 
+                { total-inspections: u0, disputed-certifications: u0, accuracy-score: u100, reputation-rating: u100, last-inspection-block: u0 }
+                (map-get? inspector-performance tx-sender)
+            ))
+        )
+        (asserts! (get is-active inspector-data) ERR_INSPECTOR_NOT_CERTIFIED)
+        (asserts! (>= stacks-block-height (get certified-at-block inspector-data)) ERR_CERT_PERIOD_EXPIRED)
+        (asserts! (<= stacks-block-height (get expires-at-block inspector-data)) ERR_CERT_PERIOD_EXPIRED)
+        (asserts! (>= grade-score u0) ERR_INVALID_QUALITY_GRADE)
+        (asserts! (<= grade-score u100) ERR_INVALID_QUALITY_GRADE)
+        (asserts! (is-none (map-get? yield-quality-certifications cert-id)) ERR_QUALITY_CERT_EXISTS)
+        (asserts! (not (get is-harvested yield-data)) ERR_YIELD_ALREADY_HARVESTED)
+        
+        (map-set yield-quality-certifications cert-id
+            {
+                yield-id: yield-id,
+                inspector: tx-sender,
+                quality-grade: quality-grade,
+                grade-score: grade-score,
+                certification-date: stacks-block-height,
+                expiry-date: expiry-date,
+                inspection-notes: inspection-notes,
+                price-multiplier: price-multiplier,
+                is-valid: true
+            }
+        )
+        
+        ;; Update inspector stats
+        (map-set certified-inspectors tx-sender (merge inspector-data {
+            inspections-completed: (+ (get inspections-completed inspector-data) u1)
+        }))
+        
+        (map-set inspector-performance tx-sender (merge performance-data {
+            total-inspections: (+ (get total-inspections performance-data) u1),
+            last-inspection-block: stacks-block-height
+        }))
+        
+        (var-set certification-counter cert-id)
+        (ok cert-id)
+    )
+)
+
+(define-public (dispute-quality-certification (cert-id uint))
+    (let
+        (
+            (cert-data (unwrap! (map-get? yield-quality-certifications cert-id) ERR_QUALITY_CERT_NOT_FOUND))
+            (yield-data (unwrap! (map-get? yields (get yield-id cert-data)) ERR_YIELD_NOT_FOUND))
+            (inspector (get inspector cert-data))
+            (performance-data (unwrap! (map-get? inspector-performance inspector) ERR_INSPECTOR_NOT_FOUND))
+        )
+        (asserts! (or (is-eq tx-sender (get farmer yield-data)) (is-eq tx-sender CONTRACT_OWNER)) ERR_NOT_AUTHORIZED)
+        (asserts! (get is-valid cert-data) ERR_QUALITY_CERT_NOT_FOUND)
+        (asserts! (<= stacks-block-height (get expiry-date cert-data)) ERR_CERT_PERIOD_EXPIRED)
+        
+        (map-set yield-quality-certifications cert-id (merge cert-data {
+            is-valid: false
+        }))
+        
+        (map-set inspector-performance inspector (merge performance-data {
+            disputed-certifications: (+ (get disputed-certifications performance-data) u1),
+            reputation-rating: (max (- (get reputation-rating performance-data) u10) u0)
+        }))
+        
+        (ok true)
+    )
+)
+
+(define-public (deactivate-inspector (inspector principal))
+    (let
+        (
+            (inspector-data (unwrap! (map-get? certified-inspectors inspector) ERR_INSPECTOR_NOT_FOUND))
+        )
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (get is-active inspector-data) ERR_INSPECTOR_NOT_CERTIFIED)
+        
+        (map-set certified-inspectors inspector (merge inspector-data {
+            is-active: false
+        }))
+        (ok true)
+    )
+)
+
+;; Private helper functions for quality certification
+(define-private (get-quality-grade (score uint))
+    (if (<= score u20) "C"
+        (if (<= score u40) "B"
+            (if (<= score u60) "B+"
+                (if (<= score u80) "A"
+                    "A+"
+                )
+            )
+        )
+    )
+)
+
+(define-private (max (a uint) (b uint))
+    (if (> a b) a b)
+)
+
